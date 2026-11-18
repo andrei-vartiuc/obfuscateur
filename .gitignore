@@ -1,0 +1,16 @@
+# Build Rust
+/target/
+**/*.rs.bk
+
+# Fichiers produits par l'app (ne jamais publier de fichiers chiffrés ou de clés)
+*.obf
+*.obf.part
+*.cle.txt
+
+# Éditeurs / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
