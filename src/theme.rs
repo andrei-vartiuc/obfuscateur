@@ -56,6 +56,11 @@ pub fn setup(ctx: &egui::Context) {
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
         w.rounding = Rounding::same(10.0);
     }
+    // Champs de saisie et cases à cocher bien visibles.
+    v.extreme_bg_color = Color32::from_rgb(17, 19, 27);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.inactive.bg_fill = SURFACE2;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, VIOLET.gamma_multiply(0.6));
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(10.0, 10.0);
@@ -139,6 +144,12 @@ pub enum Icon {
     Shield,
     Arrow,
     Plus,
+    Copy,
+    Eye,
+    EyeOff,
+    Trash,
+    Dice,
+    Quote,
 }
 
 pub fn icon(p: &Painter, icon: Icon, c: Pos2, s: f32, col: Color32) {
@@ -209,6 +220,48 @@ pub fn icon(p: &Painter, icon: Icon, c: Pos2, s: f32, col: Color32) {
             p.line_segment([pt(-0.4, 0.0), pt(0.4, 0.0)], st);
             p.add(Shape::line(vec![pt(0.18, -0.2), pt(0.4, 0.0), pt(0.18, 0.2)], st));
         }
+        Icon::Copy => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.14, -0.42), pt(0.42, 0.18)), 0.08 * s, st);
+            p.add(Shape::line(vec![pt(-0.42, -0.14), pt(-0.42, 0.42), pt(0.14, 0.42)], st));
+        }
+        Icon::Eye | Icon::EyeOff => {
+            let n = 16;
+            let mut pts = Vec::with_capacity(2 * n + 2);
+            for i in 0..=n {
+                let x = -0.46 + 0.92 * i as f32 / n as f32;
+                pts.push(pt(x, -0.3 * (1.0 - (x / 0.46).powi(2))));
+            }
+            for i in (0..=n).rev() {
+                let x = -0.46 + 0.92 * i as f32 / n as f32;
+                pts.push(pt(x, 0.3 * (1.0 - (x / 0.46).powi(2))));
+            }
+            p.add(Shape::closed_line(pts, st));
+            p.circle_filled(c, 0.13 * s, col);
+            if matches!(icon, Icon::EyeOff) {
+                p.line_segment([pt(-0.4, -0.4), pt(0.4, 0.4)], Stroke::new(st.width * 1.8, BG));
+                p.line_segment([pt(-0.4, -0.4), pt(0.4, 0.4)], st);
+            }
+        }
+        Icon::Trash => {
+            p.line_segment([pt(-0.42, -0.28), pt(0.42, -0.28)], st);
+            p.add(Shape::line(vec![pt(-0.14, -0.28), pt(-0.1, -0.42), pt(0.1, -0.42), pt(0.14, -0.28)], st));
+            p.add(Shape::line(vec![pt(-0.32, -0.28), pt(-0.26, 0.44), pt(0.26, 0.44), pt(0.32, -0.28)], st));
+            p.line_segment([pt(-0.08, -0.1), pt(-0.06, 0.28)], st);
+            p.line_segment([pt(0.08, -0.1), pt(0.06, 0.28)], st);
+        }
+        Icon::Dice => {
+            p.rect_stroke(Rect::from_center_size(c, Vec2::splat(0.84 * s)), 0.16 * s, st);
+            for (x, y) in [(-0.2, -0.2), (0.0, 0.0), (0.2, 0.2)] {
+                p.circle_filled(pt(x, y), 0.07 * s, col);
+            }
+        }
+        Icon::Quote => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.44, -0.38), pt(0.44, 0.22)), 0.14 * s, st);
+            p.add(Shape::line(vec![pt(-0.2, 0.22), pt(-0.26, 0.44), pt(0.02, 0.22)], st));
+            for x in [-0.2, 0.0, 0.2] {
+                p.circle_filled(pt(x, -0.08), 0.05 * s, col);
+            }
+        }
     }
 }
 
@@ -235,14 +288,23 @@ pub fn ease_out_back(t: f32) -> f32 {
 
 // ---------- Widgets ----------
 
-/// Gros bouton principal en dégradé.
+/// Gros bouton principal violet.
 pub fn primary_button(ui: &mut Ui, ic: Icon, text: &str, enabled: bool, width: f32) -> Response {
+    solid_button(ui, ic, text, enabled, width, VIOLET)
+}
+
+/// Gros bouton rouge pour les actions irréversibles.
+pub fn danger_button(ui: &mut Ui, ic: Icon, text: &str, width: f32) -> Response {
+    solid_button(ui, ic, text, true, width, Color32::from_rgb(220, 70, 70))
+}
+
+fn solid_button(ui: &mut Ui, ic: Icon, text: &str, enabled: bool, width: f32, color: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 50.0), if enabled { Sense::click() } else { Sense::hover() });
     let hover = ui.ctx().animate_bool_with_time(resp.id, enabled && resp.hovered(), 0.15);
     let p = ui.painter();
     if enabled {
         let lift = Color32::from_white_alpha((25.0 * hover) as u8);
-        p.rect_filled(rect, 14.0, VIOLET);
+        p.rect_filled(rect, 14.0, color);
         p.rect_filled(rect, 14.0, lift);
     } else {
         p.rect(rect, 14.0, SURFACE2, Stroke::new(1.0_f32, BORDER));
@@ -408,6 +470,79 @@ pub fn info_row(ui: &mut Ui, ic: Icon, color: Color32, label: &str, value: &str)
             let g = galley_line(ui.painter(), value, regular(14.5), TEXT, w);
             ui.label(g).on_hover_text(value);
         });
+    });
+}
+
+/// Petit bouton carré avec une icône (œil, copier…).
+pub fn icon_button(ui: &mut Ui, ic: Icon, tip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let p = ui.painter();
+    p.rect(rect, 10.0, lerp_color(SURFACE, SURFACE2, hover), Stroke::new(1.0_f32, BORDER));
+    icon(p, ic, rect.center(), 18.0, lerp_color(MUTED, TEXT, hover));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+/// Carte d'option sélectionnable (icône, titre, description, pastille radio).
+pub fn choice_card(ui: &mut Ui, ic: Icon, title: &str, sub: &str, selected: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 70.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let p = ui.painter();
+    let (fill, stroke) = if selected {
+        (lerp_color(SURFACE, VIOLET, 0.12), VIOLET)
+    } else {
+        (lerp_color(SURFACE, SURFACE2, hover), lerp_color(BORDER, VIOLET, hover * 0.5))
+    };
+    p.rect(rect, 14.0, fill, Stroke::new(1.5_f32, stroke));
+    let ib = Rect::from_center_size(Pos2::new(rect.left() + 34.0, rect.center().y), Vec2::splat(40.0));
+    p.rect_filled(ib, 10.0, if selected { VIOLET } else { SURFACE2 });
+    icon(p, ic, ib.center(), 20.0, if selected { Color32::WHITE } else { MUTED });
+    let tw = rect.width() - 64.0 - 40.0;
+    let g = galley_line(p, title, bold(15.5), TEXT, tw);
+    p.galley(Pos2::new(rect.left() + 64.0, rect.center().y - 19.0), g, TEXT);
+    let g = galley_line(p, sub, regular(12.5), MUTED, tw);
+    p.galley(Pos2::new(rect.left() + 64.0, rect.center().y + 2.0), g, MUTED);
+    let dot = Pos2::new(rect.right() - 22.0, rect.center().y);
+    p.circle_stroke(dot, 8.0, Stroke::new(1.5_f32, if selected { VIOLET } else { BORDER }));
+    if selected {
+        p.circle_filled(dot, 4.5, VIOLET);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Champ de saisie sur une ligne, masqué si `hidden`.
+pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str, hidden: bool, width: f32, mono: bool) -> Response {
+    let font = if mono { FontId::monospace(15.0) } else { regular(15.0) };
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .password(hidden)
+            .hint_text(egui::RichText::new(hint).color(MUTED.gamma_multiply(0.8)))
+            .font(font)
+            .margin(egui::Margin::symmetric(12.0, 11.0))
+            .desired_width(width),
+    )
+}
+
+/// Jauge de solidité d'une phrase secrète.
+pub fn strength_bar(ui: &mut Ui, bits: f64) {
+    let (label, col) = match bits {
+        b if b < 1.0 => ("", MUTED),
+        b if b < 60.0 => ("Trop faible", RED),
+        b if b < 80.0 => ("Correcte", AMBER),
+        _ => ("Solide", GREEN),
+    };
+    ui.horizontal(|ui| {
+        let w = ui.available_width() - 150.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, 3.0, SURFACE2);
+        let frac = (bits / 100.0).clamp(0.0, 1.0) as f32;
+        if frac > 0.0 {
+            p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, 6.0)), 3.0, col);
+        }
+        if !label.is_empty() {
+            ui.label(egui::RichText::new(format!("{label} · ~{} bits", bits as u32)).font(regular(12.5)).color(col));
+        }
     });
 }
 

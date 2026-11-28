@@ -1,24 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod crypto;
 mod icon;
 mod theme;
 
-use crypto::{KeyFile, Progress};
-use eframe::egui::{self, Align2, Color32, Margin, Pos2, Rect, RichText, Sense, Vec2};
+use crypto::{DecSecret, EncMode, KeyFile, Kind, Progress};
+use eframe::egui::{self, Align2, Color32, Margin, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 use theme::*;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Durée pendant laquelle une clé copiée reste dans le presse-papier.
+const CLIP_SECONDS: f64 = 30.0;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Obfuscateur")
-            .with_inner_size([700.0, 600.0])
-            .with_min_inner_size([560.0, 520.0])
+            .with_inner_size([720.0, 720.0])
+            .with_min_inner_size([600.0, 640.0])
             .with_icon(Arc::new(egui::IconData { rgba: icon::render(64), width: 64, height: 64 }))
             .with_drag_and_drop(true),
         ..Default::default()
@@ -33,16 +38,22 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-#[derive(PartialEq, Clone, Copy, Default)]
+#[derive(PartialEq, Clone, Copy)]
 enum Mode {
-    #[default]
     Encrypt,
     Decrypt,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum Protect {
+    Key,
+    Pass,
+}
+
 enum Outcome {
-    Encrypted(PathBuf, u64, Result<(PathBuf, KeyFile), String>),
+    Encrypted(PathBuf, u64, Result<(PathBuf, Option<KeyFile>), String>),
     Decrypted(Result<PathBuf, String>),
+    Shredded(Result<(), String>),
 }
 
 struct Job {
@@ -54,27 +65,51 @@ struct Job {
     started: Instant,
 }
 
+/// Où se trouve le secret qui ouvre le fichier chiffré.
+enum KeyHome {
+    File(PathBuf),
+    Manual,
+    Head,
+}
+
 struct Encrypted {
     original: PathBuf,
     size: u64,
     obf: PathBuf,
-    key: KeyFile,
-    saved_to: Option<PathBuf>,
+    /// Clé aléatoire (None en mode phrase secrète).
+    key: Option<KeyFile>,
+    /// None tant que la clé n'est pas mise en lieu sûr.
+    home: Option<KeyHome>,
+    copied: bool,
+    revealed: bool,
+    ack: bool,
+    shredded: bool,
 }
 
 struct App {
     logo: egui::TextureHandle,
     mode: Mode,
     job: Option<Job>,
-    encrypted: Option<Encrypted>,
-    dec_file: Option<(PathBuf, u64)>,
-    dec_key: Option<(PathBuf, KeyFile)>,
-    decrypted: Option<PathBuf>,
     error: Option<String>,
-    /// Instant (temps egui) du dernier succès, pour l'animation du badge.
     success_at: f64,
     confirm_close: bool,
     allow_close: bool,
+    confirm_shred: bool,
+    /// Effacement prévu du presse-papier : (instant, numéro de séquence Windows).
+    clip: Option<(f64, u32)>,
+
+    protect: Protect,
+    pass1: Zeroizing<String>,
+    pass2: Zeroizing<String>,
+    show_pass: bool,
+    encrypted: Option<Encrypted>,
+
+    dec_file: Option<(PathBuf, u64, Kind)>,
+    dec_keyfile: Option<(PathBuf, KeyFile)>,
+    key_text: Zeroizing<String>,
+    dec_pass: Zeroizing<String>,
+    show_dec_pass: bool,
+    decrypted: Option<PathBuf>,
 }
 
 impl App {
@@ -84,19 +119,48 @@ impl App {
             logo: ctx.load_texture("logo", img, egui::TextureOptions::LINEAR),
             mode: Mode::Encrypt,
             job: None,
-            encrypted: None,
-            dec_file: None,
-            dec_key: None,
-            decrypted: None,
             error: None,
             success_at: 0.0,
             confirm_close: false,
             allow_close: false,
+            confirm_shred: false,
+            clip: None,
+            protect: Protect::Key,
+            pass1: Zeroizing::new(String::new()),
+            pass2: Zeroizing::new(String::new()),
+            show_pass: false,
+            encrypted: None,
+            dec_file: None,
+            dec_keyfile: None,
+            key_text: Zeroizing::new(String::new()),
+            dec_pass: Zeroizing::new(String::new()),
+            show_dec_pass: false,
+            decrypted: None,
         }
     }
 
     fn key_unsaved(&self) -> bool {
-        self.encrypted.as_ref().is_some_and(|e| e.saved_to.is_none())
+        self.encrypted.as_ref().is_some_and(|e| e.home.is_none())
+    }
+
+    fn pass_check(&self) -> Result<(), &'static str> {
+        if self.pass1.chars().count() < 12 {
+            Err("Au moins 12 caractères.")
+        } else if crypto::passphrase_bits(&self.pass1) < 60.0 {
+            Err("Trop facile à deviner : allonge-la ou clique sur Générer.")
+        } else if *self.pass1 != *self.pass2 {
+            Err("Les deux saisies ne sont pas identiques.")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// La clé à utiliser pour déchiffrer : fichier de clé en priorité, sinon clé collée.
+    fn typed_key(&self) -> Option<KeyFile> {
+        match &self.dec_keyfile {
+            Some((_, kf)) => Some(kf.clone()),
+            None => KeyFile::from_human(&self.key_text).ok(),
+        }
     }
 
     /// Range un fichier glissé au bon endroit selon ce qu'il contient.
@@ -104,15 +168,16 @@ impl App {
         if self.job.is_some() {
             return;
         }
-        if crypto::looks_encrypted(&path) {
+        if let Some(kind) = crypto::inspect(&path) {
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             self.mode = Mode::Decrypt;
-            self.dec_file = Some((path, size));
+            self.dec_file = Some((path, size, kind));
             self.decrypted = None;
             self.error = None;
         } else if let Some(kf) = crypto::read_key_file(&path) {
             self.mode = Mode::Decrypt;
-            self.dec_key = Some((path, kf));
+            self.dec_keyfile = Some((path, kf));
+            self.key_text.zeroize();
             self.decrypted = None;
             self.error = None;
         } else if self.mode == Mode::Decrypt {
@@ -122,55 +187,71 @@ impl App {
         }
     }
 
+    fn start_job(&mut self, title: &'static str, file: String, icon: Icon, work: impl FnOnce(&Progress) -> Outcome + Send + 'static) {
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = channel();
+        let p = progress.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work(&p));
+        });
+        self.job = Some(Job { progress, rx, title, file, icon, started: Instant::now() });
+    }
+
     fn start_encrypt(&mut self, path: PathBuf) {
         if self.key_unsaved() {
-            self.error = Some("Enregistre d'abord la clé du fichier précédent !".into());
+            self.error = Some("Mets d'abord en lieu sûr la clé du fichier précédent !".into());
             return;
         }
         if !path.is_file() {
             self.error = Some("Glisse un fichier, pas un dossier.".into());
             return;
         }
+        let mode = match self.protect {
+            Protect::Key => EncMode::RandomKey,
+            Protect::Pass => {
+                if let Err(e) = self.pass_check() {
+                    self.error = Some(format!("Phrase secrète : {e}"));
+                    return;
+                }
+                let p = Zeroizing::new(self.pass1.to_string());
+                self.pass1.zeroize();
+                self.pass2.zeroize();
+                self.show_pass = false;
+                EncMode::Passphrase(p)
+            }
+        };
         self.encrypted = None;
         self.error = None;
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let progress = Arc::new(Progress::default());
-        let (tx, rx) = channel();
-        let (p, src) = (progress.clone(), path.clone());
-        std::thread::spawn(move || {
-            let r = crypto::encrypt_file(&src, &p);
-            let _ = tx.send(Outcome::Encrypted(src, size, r));
-        });
-        self.job = Some(Job {
-            progress,
-            rx,
-            title: "Chiffrement en cours",
-            file: file_name(&path),
-            icon: Icon::Lock,
-            started: Instant::now(),
+        self.start_job("Chiffrement en cours", file_name(&path), Icon::Lock, move |p| {
+            let r = crypto::encrypt_file(&path, &mode, p);
+            Outcome::Encrypted(path, size, r)
         });
     }
 
     fn start_decrypt(&mut self) {
-        let (Some((file, _)), Some((_, kf))) = (self.dec_file.clone(), self.dec_key.clone()) else {
-            return;
+        let Some((file, _, kind)) = self.dec_file.clone() else { return };
+        let secret = match kind {
+            Kind::Passphrase => DecSecret::Passphrase(Zeroizing::new(self.dec_pass.to_string())),
+            Kind::Key => match self.typed_key() {
+                Some(k) => DecSecret::Key(k),
+                None => return,
+            },
         };
         self.decrypted = None;
         self.error = None;
-        let progress = Arc::new(Progress::default());
-        let (tx, rx) = channel();
-        let p = progress.clone();
         let name = file_name(&file);
-        std::thread::spawn(move || {
-            let _ = tx.send(Outcome::Decrypted(crypto::decrypt_file(&file, &kf, &p)));
+        self.start_job("Déchiffrement en cours", name, Icon::Unlock, move |p| {
+            Outcome::Decrypted(crypto::decrypt_file(&file, &secret, p))
         });
-        self.job = Some(Job {
-            progress,
-            rx,
-            title: "Déchiffrement en cours",
-            file: name,
-            icon: Icon::Unlock,
-            started: Instant::now(),
+    }
+
+    fn start_shred(&mut self) {
+        let Some(enc) = &self.encrypted else { return };
+        let original = enc.original.clone();
+        let name = file_name(&original);
+        self.start_job("Destruction de l'original", name, Icon::Trash, move |p| {
+            Outcome::Shredded(crypto::shred(&original, p))
         });
     }
 
@@ -180,34 +261,57 @@ impl App {
         self.job = None;
         match outcome {
             Outcome::Encrypted(original, size, Ok((obf, key))) => {
-                self.encrypted = Some(Encrypted { original, size, obf, key, saved_to: None });
+                let home = if key.is_none() { Some(KeyHome::Head) } else { None };
+                self.encrypted = Some(Encrypted {
+                    original,
+                    size,
+                    obf,
+                    key,
+                    home,
+                    copied: false,
+                    revealed: false,
+                    ack: false,
+                    shredded: false,
+                });
                 self.success_at = now;
             }
             Outcome::Decrypted(Ok(path)) => {
                 self.decrypted = Some(path);
                 self.dec_file = None;
-                self.dec_key = None;
+                self.dec_keyfile = None;
+                self.key_text.zeroize();
+                self.dec_pass.zeroize();
+                self.show_dec_pass = false;
                 self.success_at = now;
             }
-            Outcome::Encrypted(_, _, Err(e)) | Outcome::Decrypted(Err(e)) => self.error = Some(e),
+            Outcome::Shredded(Ok(())) => {
+                if let Some(enc) = &mut self.encrypted {
+                    enc.shredded = true;
+                }
+            }
+            Outcome::Encrypted(_, _, Err(e)) | Outcome::Decrypted(Err(e)) | Outcome::Shredded(Err(e)) => {
+                self.error = Some(e)
+            }
         }
     }
 
     /// Ouvre « Enregistrer sous… » pour la clé. Renvoie true si elle a été enregistrée.
     fn save_key(&mut self, now: f64) -> bool {
         let Some(enc) = &mut self.encrypted else { return false };
+        let Some(key) = &enc.key else { return false };
         let stem = enc.obf.file_stem().and_then(|s| s.to_str()).unwrap_or("fichier");
         let Some(dest) = rfd::FileDialog::new()
-            .set_title("Où ranger la clé ?")
+            .set_title("Où ranger la clé ? (idéalement une clé USB)")
             .set_file_name(format!("{stem}.cle.txt"))
             .add_filter("Fichier texte", &["txt"])
             .save_file()
         else {
             return false;
         };
-        match std::fs::write(&dest, enc.key.to_text()) {
+        match std::fs::write(&dest, key.to_text().as_bytes()) {
             Ok(()) => {
-                enc.saved_to = Some(dest);
+                enc.home = Some(KeyHome::File(dest));
+                enc.revealed = false;
                 self.success_at = now;
                 true
             }
@@ -218,7 +322,30 @@ impl App {
         }
     }
 
-    fn badge_t(&self, ui: &egui::Ui) -> f32 {
+    fn copy_key(&mut self, now: f64) {
+        let Some(enc) = &mut self.encrypted else { return };
+        let Some(key) = &enc.key else { return };
+        match clipboard::copy_secret(&key.human()) {
+            Ok(seq) => {
+                self.clip = Some((now + CLIP_SECONDS, seq));
+                enc.copied = true;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn tick_clipboard(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some((at, seq)) = self.clip {
+            if now >= at {
+                clipboard::clear_if_unchanged(seq);
+                self.clip = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+
+    fn badge_t(&self, ui: &Ui) -> f32 {
         let t = ((ui.input(|i| i.time) - self.success_at) / 0.55) as f32;
         if t < 1.0 {
             ui.ctx().request_repaint();
@@ -226,8 +353,7 @@ impl App {
         t.clamp(0.0, 1.0)
     }
 
-    /// En-tête de carte de succès : badge animé + titre + sous-titre.
-    fn success_header(&self, ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    fn success_header(&self, ui: &mut Ui, title: &str, subtitle: &str) {
         let t = self.badge_t(ui);
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -245,11 +371,22 @@ impl App {
 
     // ---------- Écrans ----------
 
-    fn job_ui(&self, ui: &mut egui::Ui, job: &Job) {
+    fn job_ui(&self, ui: &mut Ui, job: &Job) {
         ui.add_space(30.0);
         card(None).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 spinner_icon(ui, job.icon, 36.0);
+                if job.progress.kdf.load(Ordering::Relaxed) {
+                    ui.label(RichText::new("Préparation de la clé…").font(bold(19.0)));
+                    ui.label(
+                        RichText::new(
+                            "Argon2id prend volontairement du temps et de la mémoire :\n\
+                             c'est ce qui rend ta phrase impossible à deviner par force brute.",
+                        )
+                        .color(MUTED),
+                    );
+                    return;
+                }
                 ui.label(RichText::new(job.title).font(bold(19.0)));
                 ui.label(RichText::new(&job.file).color(MUTED));
                 ui.add_space(10.0);
@@ -273,94 +410,252 @@ impl App {
         });
     }
 
-    fn encrypt_ui(&mut self, ui: &mut egui::Ui, hovering: bool) {
-        let now = ui.input(|i| i.time);
-        let Some(enc) = &self.encrypted else {
-            let h = (ui.available_height() - if self.error.is_some() { 90.0 } else { 10.0 }).clamp(220.0, 360.0);
-            let z = drop_zone(
-                ui,
-                "enc",
-                ZoneContent {
-                    icon: Icon::Upload,
-                    title: "Dépose ton fichier ici",
-                    subtitle: "ou clique pour parcourir  ·  vidéo, photo, archive… tout passe",
-                    filled: None,
-                },
-                hovering,
-                h,
-            );
-            if z.clicked {
-                if let Some(p) = rfd::FileDialog::new().set_title("Fichier à chiffrer").pick_file() {
-                    self.handle_file(p);
-                }
+    fn encrypt_setup_ui(&mut self, ui: &mut Ui, hovering: bool, room: f32) {
+        ui.columns(2, |cols| {
+            if choice_card(&mut cols[0], Icon::Key, "Clé aléatoire", "La plus sûre · un code à garder", self.protect == Protect::Key)
+                .clicked()
+            {
+                self.protect = Protect::Key;
             }
-            return;
-        };
+            if choice_card(&mut cols[1], Icon::Quote, "Phrase secrète", "Rien à stocker · à retenir", self.protect == Protect::Pass)
+                .clicked()
+            {
+                self.protect = Protect::Pass;
+            }
+        });
+        ui.add_space(4.0);
 
-        let (original, obf, size, saved) = (enc.original.clone(), enc.obf.clone(), enc.size, enc.saved_to.clone());
-        match saved {
-            None => {
-                card(None).show(ui, |ui| {
-                    self.success_header(
-                        ui,
-                        "Fichier chiffré",
-                        &format!("{}  ·  {}", file_name(&original), human_size(size)),
-                    );
-                    ui.add_space(6.0);
-                    info_row(ui, Icon::Lock, VIOLET, "Fichier chiffré créé", &short_path(&obf));
-                    info_row(ui, Icon::Shield, GREEN, "Original", "intact, rien n'a été modifié");
-                });
-                ui.add_space(6.0);
-                card(Some(AMBER)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                        ui.painter().rect_filled(rect, 12.0, AMBER.gamma_multiply(0.15));
-                        icon(ui.painter(), Icon::Key, rect.center(), 24.0, AMBER);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.label(RichText::new("Dernière étape : enregistre ta clé").font(bold(16.5)).color(AMBER));
-                            ui.label(
-                                RichText::new(
-                                    "Sans elle, le fichier chiffré est perdu pour toujours. \
-                                     Range-la ailleurs que le fichier (clé USB, cloud…).",
-                                )
-                                .color(MUTED),
-                            );
-                        });
-                    });
-                    ui.add_space(8.0);
-                    let w = ui.available_width();
-                    if primary_button(ui, Icon::Key, "Enregistrer le fichier de clé", true, w).clicked() {
-                        self.save_key(now);
-                    }
-                });
-            }
-            Some(key_path) => {
-                card(None).show(ui, |ui| {
-                    self.success_header(ui, "Tout est prêt", "Ton fichier est protégé.");
-                    ui.add_space(6.0);
-                    info_row(ui, Icon::Lock, VIOLET, "Fichier chiffré", &short_path(&obf));
-                    info_row(ui, Icon::Key, AMBER, "Clé", &short_path(&key_path));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ghost_button(ui, Icon::Folder, "Ouvrir le dossier").clicked() {
-                            reveal(&obf);
-                        }
-                        if ghost_button(ui, Icon::Plus, "Chiffrer un autre fichier").clicked() {
-                            self.encrypted = None;
-                        }
-                    });
-                });
+        let mut ready = true;
+        let mut used = 92.0;
+        if self.protect == Protect::Pass {
+            ready = self.passphrase_ui(ui);
+            used += 228.0;
+        }
+        let h = (room - used - if self.error.is_some() { 80.0 } else { 0.0 }).clamp(160.0, 340.0);
+        let (title, subtitle) = if ready {
+            ("Dépose ton fichier ici", "ou clique pour parcourir  ·  vidéo, photo, archive… tout passe")
+        } else {
+            ("Termine d'abord ta phrase secrète", "elle doit être solide et saisie deux fois")
+        };
+        let z = drop_zone(ui, "enc", ZoneContent { icon: Icon::Upload, title, subtitle, filled: None }, hovering && ready, h);
+        if z.clicked && ready {
+            if let Some(p) = rfd::FileDialog::new().set_title("Fichier à chiffrer").pick_file() {
+                self.handle_file(p);
             }
         }
     }
 
-    fn decrypt_ui(&mut self, ui: &mut egui::Ui, hovering: bool) {
+    /// Saisie de la phrase secrète. Renvoie true si elle est valide.
+    fn passphrase_ui(&mut self, ui: &mut Ui) -> bool {
+        let mut ok = false;
+        card(None).inner_margin(Margin::same(16.0)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Ta phrase secrète").font(bold(15.5)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, Icon::Dice, "Générer").on_hover_text("Crée une phrase aléatoire solide (~93 bits)").clicked() {
+                        let g = crypto::generate_passphrase();
+                        *self.pass1 = g.to_string();
+                        *self.pass2 = g.to_string();
+                        self.show_pass = true;
+                    }
+                });
+            });
+            let w = ui.available_width() - 52.0 - 24.0;
+            ui.horizontal(|ui| {
+                text_field(ui, &mut self.pass1, "Au moins 12 caractères, idéalement plusieurs mots", !self.show_pass, w, false);
+                let (ic, tip) = if self.show_pass { (Icon::EyeOff, "Masquer") } else { (Icon::Eye, "Afficher") };
+                if icon_button(ui, ic, tip).clicked() {
+                    self.show_pass = !self.show_pass;
+                }
+            });
+            text_field(ui, &mut self.pass2, "Confirme la phrase", !self.show_pass, w, false);
+            strength_bar(ui, crypto::passphrase_bits(&self.pass1));
+            match self.pass_check() {
+                Ok(()) => {
+                    ok = true;
+                    ui.label(
+                        RichText::new("✔ Retiens-la bien : elle n'est enregistrée nulle part, personne ne pourra la retrouver.")
+                            .font(regular(12.5))
+                            .color(GREEN),
+                    );
+                }
+                Err(e) if !self.pass1.is_empty() => {
+                    ui.label(RichText::new(e).font(regular(12.5)).color(AMBER));
+                }
+                Err(_) => {}
+            }
+        });
+        ok
+    }
+
+    fn encrypt_ui(&mut self, ui: &mut Ui, hovering: bool, room: f32) {
+        let now = ui.input(|i| i.time);
+        let Some(enc) = &self.encrypted else {
+            self.encrypt_setup_ui(ui, hovering, room);
+            return;
+        };
+        let (original, obf, size) = (enc.original.clone(), enc.obf.clone(), enc.size);
+
+        if enc.home.is_none() {
+            card(None).show(ui, |ui| {
+                self.success_header(ui, "Fichier chiffré", &format!("{}  ·  {}", file_name(&original), human_size(size)));
+                ui.add_space(6.0);
+                info_row(ui, Icon::Lock, VIOLET, "Fichier chiffré créé", &short_path(&obf));
+            });
+            ui.add_space(6.0);
+            self.key_card(ui, now);
+            return;
+        }
+
+        card(None).show(ui, |ui| {
+            let enc = self.encrypted.as_ref().unwrap();
+            let sub = match enc.home {
+                Some(KeyHome::Head) => "Protégé par ta phrase secrète.",
+                Some(KeyHome::Manual) => "Ta clé est entre tes mains, rien sur le disque.",
+                _ => "Ton fichier est protégé.",
+            };
+            self.success_header(ui, "Tout est prêt", sub);
+            ui.add_space(6.0);
+            info_row(ui, Icon::Lock, VIOLET, "Fichier chiffré", &short_path(&obf));
+            match &enc.home {
+                Some(KeyHome::File(p)) => info_row(ui, Icon::Key, AMBER, "Clé", &short_path(p)),
+                Some(KeyHome::Manual) => info_row(ui, Icon::Key, AMBER, "Clé", "copiée ou notée par toi, aucune trace sur le disque"),
+                _ => info_row(ui, Icon::Quote, AMBER, "Phrase secrète", "uniquement dans ta tête, aucune trace sur le disque"),
+            }
+            if enc.shredded {
+                info_row(ui, Icon::Trash, GREEN, "Original", "détruit : écrasé puis supprimé");
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ghost_button(ui, Icon::Folder, "Ouvrir le dossier").clicked() {
+                    reveal(&obf);
+                }
+                if ghost_button(ui, Icon::Plus, "Chiffrer un autre fichier").clicked() {
+                    self.encrypted = None;
+                }
+            });
+        });
+
+        if self.encrypted.as_ref().is_some_and(|e| !e.shredded) {
+            ui.add_space(6.0);
+            card(Some(RED)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    icon_ui(ui, Icon::Warning, 28.0, RED);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(RichText::new("L'original est toujours là, en clair").font(bold(16.0)));
+                        ui.label(
+                            RichText::new(format!(
+                                "« {} » reste lisible sur ton disque. Détruis-le pour ne garder que la version chiffrée.",
+                                file_name(&original)
+                            ))
+                            .color(MUTED),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                let w = ui.available_width();
+                if danger_button(ui, Icon::Trash, "Détruire l'original", w).clicked() {
+                    self.confirm_shred = true;
+                }
+            });
+        }
+    }
+
+    /// Carte « mets ta clé en lieu sûr » : enregistrer, copier, afficher.
+    fn key_card(&mut self, ui: &mut Ui, now: f64) {
+        card(Some(AMBER)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                ui.painter().rect_filled(rect, 12.0, AMBER.gamma_multiply(0.15));
+                icon(ui.painter(), Icon::Key, rect.center(), 24.0, AMBER);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(RichText::new("Mets ta clé en lieu sûr").font(bold(16.5)).color(AMBER));
+                    ui.label(RichText::new("Sans elle, le fichier est perdu pour toujours. Garde-la ailleurs que sur ce disque.").color(MUTED));
+                });
+            });
+            ui.add_space(8.0);
+            let w = ui.available_width();
+            if primary_button(ui, Icon::Key, "Enregistrer le fichier de clé", true, w)
+                .on_hover_text("Idéalement sur une clé USB : un fichier supprimé d'un disque peut se récupérer.")
+                .clicked()
+            {
+                self.save_key(now);
+            }
+            let (copied, revealed) = {
+                let e = self.encrypted.as_ref().unwrap();
+                (e.copied, e.revealed)
+            };
+            ui.horizontal(|ui| {
+                if ghost_button(ui, Icon::Copy, "Copier la clé")
+                    .on_hover_text("Pour la coller dans un gestionnaire de mots de passe. Rien n'est écrit sur le disque.")
+                    .clicked()
+                {
+                    self.copy_key(now);
+                }
+                let (ic, label) = if revealed { (Icon::EyeOff, "Masquer la clé") } else { (Icon::Eye, "Afficher pour la noter") };
+                if ghost_button(ui, ic, label).clicked() {
+                    if let Some(e) = &mut self.encrypted {
+                        e.revealed = !e.revealed;
+                    }
+                }
+            });
+
+            if revealed {
+                if let Some(k) = self.encrypted.as_ref().and_then(|e| e.key.as_ref()) {
+                    egui::Frame::none().fill(BG).rounding(10.0).inner_margin(Margin::same(12.0)).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let h = k.human();
+                        let groups: Vec<&str> = h.split('-').collect();
+                        let shown = Zeroizing::new(format!("{}\n{}", groups[..6].join("-"), groups[6..].join("-")));
+                        ui.label(RichText::new(shown.as_str()).font(egui::FontId::monospace(17.0)).color(TEXT));
+                    });
+                }
+            }
+            if copied {
+                let text = match self.clip {
+                    Some((at, _)) => format!(
+                        "Copiée · exclue de l'historique Windows et du cloud · effacée du presse-papier dans {} s",
+                        (at - now).ceil().max(0.0) as u32
+                    ),
+                    None => "Presse-papier effacé.".to_string(),
+                };
+                ui.horizontal(|ui| {
+                    icon_ui(ui, Icon::Shield, 18.0, GREEN);
+                    ui.label(RichText::new(text).font(regular(12.5)).color(MUTED));
+                });
+            }
+            if copied || revealed {
+                ui.add_space(2.0);
+                let e = self.encrypted.as_mut().unwrap();
+                ui.checkbox(&mut e.ack, "J'ai rangé ma clé en lieu sûr (gestionnaire de mots de passe, papier…)");
+                if e.ack {
+                    let w = ui.available_width();
+                    if primary_button(ui, Icon::Check, "C'est fait", true, w).clicked() {
+                        e.home = Some(KeyHome::Manual);
+                        e.revealed = false;
+                        self.success_at = now;
+                    }
+                }
+            }
+        });
+    }
+
+    fn decrypt_ui(&mut self, ui: &mut Ui, hovering: bool, room: f32) {
         if let Some(out) = self.decrypted.clone() {
             card(None).show(ui, |ui| {
                 self.success_header(ui, "Fichier restauré", &file_name(&out));
                 ui.add_space(6.0);
                 info_row(ui, Icon::File, GREEN, "Emplacement", &short_path(&out));
+                ui.label(
+                    RichText::new("Il est de nouveau en clair : pense à le détruire quand tu as fini.")
+                        .font(regular(12.5))
+                        .color(MUTED),
+                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ghost_button(ui, Icon::Folder, "Ouvrir le dossier").clicked() {
@@ -374,9 +669,12 @@ impl App {
             return;
         }
 
-        let h = (ui.available_height() - 90.0 - if self.error.is_some() { 80.0 } else { 0.0 }).clamp(190.0, 300.0);
-        let file_detail = self.dec_file.as_ref().map(|(p, s)| (file_name(p), format!("Fichier chiffré  ·  {}", human_size(*s))));
-        let key_detail = self.dec_key.as_ref().map(|(p, _)| file_name(p));
+        let h = (room - 90.0 - if self.error.is_some() { 80.0 } else { 0.0 }).clamp(220.0, 330.0);
+        let kind = self.dec_file.as_ref().map(|f| f.2);
+        let file_detail = self.dec_file.as_ref().map(|(p, s, k)| {
+            let what = if *k == Kind::Passphrase { "Phrase secrète" } else { "Clé" };
+            (file_name(p), format!("Protégé par : {what}  ·  {}", human_size(*s)))
+        });
         let mut pick = None; // Some(true) = fichier chiffré, Some(false) = clé
         ui.columns(2, |cols| {
             let z = drop_zone(
@@ -397,22 +695,9 @@ impl App {
             if z.clicked {
                 pick = Some(true);
             }
-            let z = drop_zone(
-                &mut cols[1],
-                "dec_key",
-                ZoneContent {
-                    icon: Icon::Key,
-                    title: "Fichier de clé",
-                    subtitle: "le .txt enregistré au chiffrement",
-                    filled: key_detail.as_deref().map(|n| (n, "Clé prête")),
-                },
-                hovering,
-                h,
-            );
-            if z.cleared {
-                self.dec_key = None;
-            }
-            if z.clicked {
+            if kind == Some(Kind::Passphrase) {
+                self.pass_entry_ui(&mut cols[1], h);
+            } else if self.key_entry_ui(&mut cols[1], hovering, h) {
                 pick = Some(false);
             }
         });
@@ -428,23 +713,93 @@ impl App {
         }
 
         ui.add_space(8.0);
-        let ready = self.dec_file.is_some() && self.dec_key.is_some();
-        let label = match (self.dec_file.is_some(), self.dec_key.is_some()) {
+        let secret_ready = match kind {
+            Some(Kind::Passphrase) => !self.dec_pass.is_empty(),
+            _ => self.typed_key().is_some(),
+        };
+        let label = match (self.dec_file.is_some(), secret_ready) {
             (true, true) => "Déchiffrer",
             (false, true) => "Il manque le fichier chiffré",
+            (true, false) if kind == Some(Kind::Passphrase) => "Saisis la phrase secrète",
             (true, false) => "Il manque la clé",
-            (false, false) => "Glisse les deux fichiers",
+            (false, false) => "Glisse le fichier chiffré",
         };
         let w = ui.available_width();
+        let ready = self.dec_file.is_some() && secret_ready;
         if primary_button(ui, Icon::Unlock, label, ready, w).clicked() {
             self.start_decrypt();
         }
     }
 
-    fn error_ui(&mut self, ui: &mut egui::Ui) {
+    /// Colonne de droite pour un fichier protégé par clé : déposer le fichier ou coller la clé.
+    /// Renvoie true si l'utilisateur a cliqué pour choisir un fichier de clé.
+    fn key_entry_ui(&mut self, ui: &mut Ui, hovering: bool, h: f32) -> bool {
+        let key_name = self.dec_keyfile.as_ref().map(|(p, _)| file_name(p));
+        let z = drop_zone(
+            ui,
+            "dec_key",
+            ZoneContent {
+                icon: Icon::Key,
+                title: "Fichier de clé",
+                subtitle: "le .txt de la clé",
+                filled: key_name.as_deref().map(|n| (n, "Clé prête")),
+            },
+            hovering,
+            h - 78.0,
+        );
+        if z.cleared {
+            self.dec_keyfile = None;
+        }
+        if self.dec_keyfile.is_none() {
+            let w = ui.available_width() - 24.0;
+            text_field(ui, &mut self.key_text, "ou colle la clé : XXXXX-XXXXX-…", false, w, true);
+            if !self.key_text.is_empty() {
+                let (msg, col) = match KeyFile::from_human(&self.key_text) {
+                    Ok(_) => ("✔ Clé valide".to_string(), GREEN),
+                    Err(e) => (e, AMBER),
+                };
+                ui.label(RichText::new(msg).font(regular(12.5)).color(col));
+            }
+        }
+        z.clicked
+    }
+
+    fn pass_entry_ui(&mut self, ui: &mut Ui, h: f32) {
+        egui::Frame::none()
+            .fill(SURFACE)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .rounding(18.0)
+            .inner_margin(Margin::same(18.0))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(ui.available_width(), h - 36.0));
+                ui.vertical_centered(|ui| {
+                    ui.add_space(12.0);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(68.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 34.0, VIOLET.gamma_multiply(0.14));
+                    icon(ui.painter(), Icon::Quote, rect.center(), 30.0, VIOLET);
+                    ui.label(RichText::new("Phrase secrète").font(bold(17.0)));
+                    ui.label(RichText::new("ce fichier s'ouvre avec une phrase").font(regular(13.0)).color(MUTED));
+                });
+                ui.add_space(8.0);
+                let w = ui.available_width() - 52.0 - 24.0;
+                ui.horizontal(|ui| {
+                    let r = text_field(ui, &mut self.dec_pass, "Ta phrase secrète", !self.show_dec_pass, w, false);
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.dec_pass.is_empty() {
+                        self.start_decrypt();
+                    }
+                    let (ic, tip) = if self.show_dec_pass { (Icon::EyeOff, "Masquer") } else { (Icon::Eye, "Afficher") };
+                    if icon_button(ui, ic, tip).clicked() {
+                        self.show_dec_pass = !self.show_dec_pass;
+                    }
+                });
+            });
+    }
+
+    fn error_ui(&mut self, ui: &mut Ui) {
         let Some(msg) = self.error.clone() else { return };
         ui.add_space(10.0);
         card(Some(RED)).inner_margin(Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 icon_ui(ui, Icon::Warning, 22.0, RED);
                 ui.label(RichText::new(msg).color(TEXT));
@@ -469,12 +824,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
-                    ui.painter().image(
-                        self.logo.id(),
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    ui.painter().image(self.logo.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -492,7 +842,7 @@ impl App {
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(24.0, 12.0)))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
-                let text = "XChaCha20-Poly1305   ·   clé 256 bits   ·   100 % local, rien n'est envoyé";
+                let text = "XChaCha20-Poly1305   ·   Argon2id   ·   100 % local, rien n'est envoyé";
                 let g = galley_line(ui.painter(), text, regular(12.0), MUTED, rect.width() - 30.0);
                 let x0 = rect.center().x - (g.size().x + 22.0) / 2.0;
                 icon(ui.painter(), Icon::Shield, Pos2::new(x0 + 7.0, rect.center().y), 14.0, GREEN.gamma_multiply(0.8));
@@ -501,73 +851,76 @@ impl App {
     }
 
     fn close_dialog(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("dim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                ui.allocate_rect(screen, Sense::click());
-                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
-            });
         let now = ctx.input(|i| i.time);
-        egui::Area::new(egui::Id::new("modal"))
-            .order(egui::Order::Tooltip)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                card(None).shadow(egui::epaint::Shadow {
-                    offset: Vec2::new(0.0, 12.0),
-                    blur: 40.0,
-                    spread: 0.0,
-                    color: Color32::from_black_alpha(140),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(400.0);
-                    if self.job.is_some() {
-                        ui.horizontal(|ui| {
-                            icon_ui(ui, Icon::Lock, 28.0, VIOLET_LIGHT);
-                            ui.label(RichText::new("Opération en cours").font(bold(18.0)));
-                        });
-                        ui.label(RichText::new("Attends qu'elle se termine avant de quitter.").color(MUTED));
-                        ui.add_space(6.0);
-                        if ghost_button(ui, Icon::Check, "D'accord").clicked() {
-                            self.confirm_close = false;
-                        }
-                        return;
+        modal(ctx, "close", |ui| {
+            if self.job.is_some() {
+                modal_title(ui, Icon::Lock, VIOLET_LIGHT, "Opération en cours");
+                ui.label(RichText::new("Attends qu'elle se termine avant de quitter.").color(MUTED));
+                ui.add_space(6.0);
+                if ghost_button(ui, Icon::Check, "D'accord").clicked() {
+                    self.confirm_close = false;
+                }
+                return;
+            }
+            modal_title(ui, Icon::Warning, AMBER, "Ta clé n'est pas en lieu sûr");
+            ui.label(RichText::new("Sans elle, le fichier chiffré ne pourra jamais être ouvert.").color(MUTED));
+            ui.add_space(8.0);
+            let w = ui.available_width();
+            if primary_button(ui, Icon::Key, "Enregistrer la clé et quitter", true, w).clicked() && self.save_key(now) {
+                self.quit(ctx);
+            }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if ghost_button(ui, Icon::Close, "Quitter sans clé").clicked() {
+                    if let Some(enc) = &self.encrypted {
+                        let _ = std::fs::remove_file(&enc.obf);
                     }
-                    ui.horizontal(|ui| {
-                        icon_ui(ui, Icon::Warning, 30.0, AMBER);
-                        ui.label(RichText::new("Ta clé n'est pas enregistrée").font(bold(19.0)));
-                    });
-                    ui.label(
-                        RichText::new("Sans elle, le fichier chiffré ne pourra jamais être ouvert.").color(MUTED),
-                    );
-                    ui.add_space(8.0);
-                    let w = ui.available_width();
-                    if primary_button(ui, Icon::Key, "Enregistrer la clé et quitter", true, w).clicked()
-                        && self.save_key(now)
-                    {
-                        self.quit(ctx);
-                    }
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        if ghost_button(ui, Icon::Close, "Quitter sans clé").clicked() {
-                            if let Some(enc) = &self.encrypted {
-                                let _ = std::fs::remove_file(&enc.obf);
-                            }
-                            self.quit(ctx);
-                        }
-                        if ghost_button(ui, Icon::Arrow, "Revenir").clicked() {
-                            self.confirm_close = false;
-                        }
-                    });
-                    ui.label(
-                        RichText::new("« Quitter sans clé » supprime le fichier chiffré. Ton original reste intact.")
-                            .font(regular(12.0))
-                            .color(MUTED),
-                    );
-                });
+                    self.quit(ctx);
+                }
+                if ghost_button(ui, Icon::Arrow, "Revenir").clicked() {
+                    self.confirm_close = false;
+                }
             });
+            ui.label(
+                RichText::new("« Quitter sans clé » supprime le fichier chiffré. Ton original reste intact.")
+                    .font(regular(12.0))
+                    .color(MUTED),
+            );
+        });
+    }
+
+    fn shred_dialog(&mut self, ctx: &egui::Context) {
+        let name = self.encrypted.as_ref().map(|e| file_name(&e.original)).unwrap_or_default();
+        modal(ctx, "shred", |ui| {
+            modal_title(ui, Icon::Trash, RED, "Détruire l'original ?");
+            ui.label(format!(
+                "« {name} » va être écrasé avec des données aléatoires, puis supprimé. \
+                 C'est irréversible : seule la version chiffrée restera."
+            ));
+            ui.add_space(4.0);
+            egui::Frame::none().fill(BG).rounding(10.0).inner_margin(Margin::same(12.0)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(RichText::new("Ce que ça ne peut pas effacer").font(bold(13.5)).color(AMBER));
+                for line in [
+                    "Sur un SSD, l'écrasement n'est pas garanti à 100 % : le disque répartit lui-même ses écritures.",
+                    "Les copies déjà faites par Windows ou d'autres logiciels : miniatures, fichiers récents, sauvegardes, cloud, corbeille…",
+                    "Pour une protection vraiment complète, le fichier ne doit jamais avoir existé en clair sur cette machine (ou le disque doit être chiffré, par exemple avec BitLocker).",
+                ] {
+                    ui.label(RichText::new(format!("•  {line}")).font(regular(12.5)).color(MUTED));
+                }
+            });
+            ui.add_space(8.0);
+            let w = ui.available_width();
+            if danger_button(ui, Icon::Trash, "Détruire définitivement", w).clicked() {
+                self.confirm_shred = false;
+                self.start_shred();
+            }
+            ui.add_space(2.0);
+            if ghost_button(ui, Icon::Arrow, "Annuler").clicked() {
+                self.confirm_shred = false;
+            }
+        });
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
@@ -576,15 +929,46 @@ impl App {
     }
 }
 
+fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut Ui)) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new((id, "dim")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_rect(screen, Sense::click());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+        });
+    egui::Area::new(egui::Id::new((id, "modal")))
+        .order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(480.0);
+            card(None)
+                .shadow(egui::epaint::Shadow { offset: Vec2::new(0.0, 12.0), blur: 40.0, spread: 0.0, color: Color32::from_black_alpha(140) })
+                .show(ui, |ui| {
+                    ui.set_width(440.0);
+                    add(ui);
+                });
+        });
+}
+
+fn modal_title(ui: &mut Ui, ic: Icon, col: Color32, text: &str) {
+    ui.horizontal(|ui| {
+        icon_ui(ui, ic, 30.0, col);
+        ui.label(RichText::new(text).font(bold(19.0)));
+    });
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
         self.poll_job(now);
+        self.tick_clipboard(ctx, now);
         if self.job.is_some() {
             ctx.request_repaint();
         }
 
-        // Fermeture : bloquée tant que la clé n'est pas enregistrée.
+        // Fermeture : bloquée tant que la clé n'est pas en lieu sûr.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
             && (self.key_unsaved() || self.job.is_some())
@@ -593,9 +977,8 @@ impl eframe::App for App {
             self.confirm_close = true;
         }
 
-        let dropped: Vec<PathBuf> =
-            ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !self.confirm_close {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !self.confirm_close && !self.confirm_shred {
             for p in dropped {
                 self.handle_file(p);
             }
@@ -613,19 +996,31 @@ impl eframe::App for App {
                     self.error = None;
                 }
                 ui.add_space(14.0);
-                if let Some(job) = &self.job {
-                    self.job_ui(ui, job);
-                } else {
-                    match self.mode {
-                        Mode::Encrypt => self.encrypt_ui(ui, hovering),
-                        Mode::Decrypt => self.decrypt_ui(ui, hovering),
+                let room = ui.available_height();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if let Some(job) = &self.job {
+                        self.job_ui(ui, job);
+                    } else {
+                        match self.mode {
+                            Mode::Encrypt => self.encrypt_ui(ui, hovering, room),
+                            Mode::Decrypt => self.decrypt_ui(ui, hovering, room),
+                        }
                     }
-                }
-                self.error_ui(ui);
+                    self.error_ui(ui);
+                });
             });
 
         if self.confirm_close {
             self.close_dialog(ctx);
+        } else if self.confirm_shred {
+            self.shred_dialog(ctx);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Ne jamais laisser une clé traîner dans le presse-papier après la fermeture.
+        if let Some((_, seq)) = self.clip.take() {
+            clipboard::clear_if_unchanged(seq);
         }
     }
 }
@@ -648,9 +1043,7 @@ fn reveal(p: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer")
-            .raw_arg(format!("/select,\"{}\"", p.display()))
-            .spawn();
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
     }
     #[cfg(not(windows))]
     if let Some(dir) = p.parent() {

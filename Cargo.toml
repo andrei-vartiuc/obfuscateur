@@ -1,6 +1,6 @@
 [package]
 name = "obfuscateur"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Chiffre n'importe quel fichier (XChaCha20-Poly1305) avec une interface simple en glisser-déposer"
 license = "MIT"
@@ -14,6 +14,9 @@ rand = "0.8"
 base64 = "0.22"
 eframe = "0.29"
 rfd = "0.15"
+argon2 = "0.5"
+sha2 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
 
 [build-dependencies]
 ico = "0.3"
